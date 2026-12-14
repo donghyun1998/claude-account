@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Claude 데스크탑 계정 전환.
+#
+# 활성 프로필은 ~/Library/Application Support/Claude 에 있고, 쉬는 프로필은 같은 위치의 Claude.<이름> 폴더에 있다.
+# 로그인 정보(Local Storage, Cookies, config.json 등)는 프로필 폴더마다 따로 둔다.
+# 사이드바 세션 목록, 하위 세션 알림, 큰 내려받기 폴더는 Claude.shared 하나를 모든 프로필이 심링크로 같이 쓴다.
+# 앱이 꺼진 상태에서만 폴더를 옮긴다. 앱 두 개를 동시에 띄우지 않는다는 전제다.
+#
+# 사용법
+#   claude-account init <지금 프로필 이름>   처음 한 번. 지금 로그인된 계정에 이름을 붙이고 공용 폴더를 만든다
+#   claude-account new <이름>                빈 프로필을 만든다. use 하면 로그아웃 상태로 열리니 로그인한다
+#   claude-account use <이름>                앱을 끄고 프로필을 바꾼 뒤 다시 연다
+#   claude-account status                    활성 프로필과 쉬는 프로필을 보여 준다
+set -euo pipefail
+
+BASE="${CLAUDE_ACCOUNT_BASE:-$HOME/Library/Application Support}"
+ACTIVE="$BASE/Claude"
+SHARED="$BASE/Claude.shared"
+MARKER=".claude-account"
+APP_NAME="Claude"
+TS="$(date +%Y%m%d-%H%M%S)"
+
+# 디렉터리는 심링크로 실시간 공유한다.
+# vm_bundles, claude-code, claude-code-vm 은 합쳐 13GB 정도라 프로필마다 다시 내려받지 않게 같이 쓴다.
+SHARED_DIRS=(claude-code-sessions side-session-notes vm_bundles claude-code claude-code-vm)
+# 파일은 앱이 임시 파일을 쓴 뒤 바꿔치기하면 심링크가 일반 파일로 바뀔 수 있다.
+# 그래서 전환할 때 나가는 프로필에서 들어오는 프로필로 복사한다.
+SYNCED_FILES=(git-worktrees.json ccd-session-presets.json)
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'claude-account: %s\n' "$*" >&2; exit 1; }
+
+# 시험할 때는 CLAUDE_ACCOUNT_NO_APP=1 로 앱 종료와 실행을 건너뛴다.
+app_running() {
+  [[ -n "${CLAUDE_ACCOUNT_NO_APP:-}" ]] && return 1
+  pgrep -x "$APP_NAME" >/dev/null
+}
+
+# Claude 앱 안의 터미널에서 실행하면 앱을 끄는 순간 이 스크립트도 같이 죽어서 폴더가 반쯤 옮겨진 채로 남는다.
+inside_claude_app() {
+  local pid=$$ comm
+  while [[ "$pid" -gt 1 ]]; do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+    [[ "$comm" == *"/$APP_NAME.app/"* ]] && return 0
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    [[ -n "$pid" ]] || return 1
+  done
+  return 1
+}
+
+quit_app() {
+  app_running || return 0
+  inside_claude_app && die "Claude 앱 안의 터미널에서는 실행하지 마라. 앱을 끄면 이 스크립트도 같이 죽는다. 터미널 앱(Terminal, iTerm)에서 실행해라."
+  log "Claude 앱을 종료한다..."
+  osascript -e "quit app \"$APP_NAME\"" >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do
+    app_running || return 0
+    sleep 1
+  done
+  die "60초 안에 앱이 꺼지지 않았다. 직접 종료한 뒤 다시 실행해라."
+}
+
+open_app() {
+  [[ -n "${CLAUDE_ACCOUNT_NO_APP:-}" ]] && return 0
+  open -a "$APP_NAME"
+}
+
+require_app_closed() {
+  app_running && die "Claude 앱이 켜져 있다. 앱을 완전히 종료한 뒤 다시 실행해라." || true
+}
+
+require_valid_name() {
+  [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || die "프로필 이름은 영문, 숫자, -, _ 만 쓴다: $1"
+  [[ "$1" != "shared" ]] || die "shared 는 공용 폴더 이름이라 프로필 이름으로 못 쓴다."
+}
+
+active_name() {
+  cat "$ACTIVE/$MARKER" 2>/dev/null || true
+}
+
+# 프로필 폴더 안의 공용 디렉터리를 Claude.shared 로 가는 심링크로 맞춘다. 여러 번 불러도 결과가 같다.
+link_shared() {
+  local profile="$1" name target
+  mkdir -p "$SHARED"
+  for name in "${SHARED_DIRS[@]}"; do
+    target="$profile/$name"
+    [[ -L "$target" ]] && continue
+    if [[ -e "$target" ]]; then
+      if [[ -e "$SHARED/$name" ]]; then
+        # 공용본이 이미 있는데 프로필에 실제 폴더가 생겼다. 지우지 않고 옆으로 치워 둔다.
+        mkdir -p "$SHARED/.backups"
+        mv "$target" "$SHARED/.backups/$(basename "$profile")-$name-$TS"
+        log "  $name: 프로필에 따로 생긴 폴더를 $SHARED/.backups 로 옮겼다"
+      else
+        mv "$target" "$SHARED/$name"
+      fi
+    else
+      mkdir -p "$SHARED/$name"
+    fi
+    ln -s "$SHARED/$name" "$target"
+  done
+}
+
+# 사이드바 목록은 claude-code-sessions/<계정 ID>/<조직 ID>/ 에 계정마다 따로 쌓인다.
+# 기준 폴더 하나를 정하고, 나머지 계정·조직 폴더를 그 폴더로 가는 심링크로 바꿔서 어느 계정으로 로그인해도 같은 목록을 보게 한다.
+# 나머지 폴더에 있던 세션 파일(local_*)은 기준 폴더로 옮기고, 남은 것은 .backups 로 치운다.
+link_orgs() {
+  local sessions="$SHARED/claude-code-sessions" primary_file="$SHARED/.primary-org"
+  local primary org best best_count count rel entry
+  [[ -d "$sessions" ]] || return 0
+  shopt -s nullglob
+
+  if [[ -f "$primary_file" ]]; then
+    primary="$(cat "$primary_file")"
+  else
+    best="" best_count=-1
+    for org in "$sessions"/*/*/; do
+      org="${org%/}"
+      [[ -L "$org" ]] && continue
+      count=$(find "$org" -maxdepth 1 -name 'local_*' | wc -l | tr -d ' ')
+      if (( count > best_count )); then best="$org" best_count=$count; fi
+    done
+    [[ -n "$best" ]] || { shopt -u nullglob; return 0; }
+    primary="${best#"$sessions"/}"
+    printf '%s\n' "$primary" > "$primary_file"
+    log "  사이드바 기준 폴더: $primary (세션 $best_count 개)"
+  fi
+
+  for org in "$sessions"/*/*/; do
+    org="${org%/}"
+    [[ -L "$org" ]] && continue
+    rel="${org#"$sessions"/}"
+    [[ "$rel" == "$primary" ]] && continue
+    for entry in "$org"/local_*; do
+      mv -n "$entry" "$sessions/$primary/" || true
+    done
+    mkdir -p "$SHARED/.backups"
+    mv "$org" "$SHARED/.backups/org-${rel//\//_}-$TS"
+    ln -s "../$primary" "$org"
+    log "  $rel 를 $primary 로 연결했다"
+  done
+  shopt -u nullglob
+}
+
+cmd_init() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "사용법: claude-account init <지금 프로필 이름>"
+  require_valid_name "$name"
+  require_app_closed
+  [[ -d "$ACTIVE" ]] || die "$ACTIVE 가 없다."
+  [[ ! -L "$ACTIVE" ]] || die "$ACTIVE 가 심링크다. 다른 전환 도구를 쓰고 있으면 먼저 정리해라."
+  [[ -z "$(active_name)" ]] || die "이미 초기화돼 있다. 활성 프로필: $(active_name)"
+
+  local backup="$BASE/Claude.backup-$TS" item
+  mkdir -p "$backup"
+  for item in claude-code-sessions side-session-notes "${SYNCED_FILES[@]}"; do
+    [[ -e "$ACTIVE/$item" ]] && cp -Rp "$ACTIVE/$item" "$backup/"
+  done
+  log "사이드바 관련 파일을 $backup 에 백업했다."
+
+  printf '%s\n' "$name" > "$ACTIVE/$MARKER"
+  link_shared "$ACTIVE"
+  link_orgs
+  log "초기화했다. 지금 프로필: $name"
+}
+
+cmd_new() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "사용법: claude-account new <이름>"
+  require_valid_name "$name"
+  [[ -n "$(active_name)" ]] || die "먼저 claude-account init <이름> 을 실행해라."
+  [[ "$(active_name)" != "$name" ]] || die "$name 은 지금 활성 프로필이다."
+  local dir="$BASE/Claude.$name"
+  [[ ! -e "$dir" ]] || die "$dir 가 이미 있다."
+  mkdir -p "$dir"
+  printf '%s\n' "$name" > "$dir/$MARKER"
+  link_shared "$dir"
+  log "프로필 $name 을 만들었다. claude-account use $name 으로 열고 그 계정으로 로그인해라."
+}
+
+cmd_use() {
+  local name="${1:-}" cur target parked f
+  [[ -n "$name" ]] || die "사용법: claude-account use <이름>"
+  require_valid_name "$name"
+  cur="$(active_name)"
+  [[ -n "$cur" ]] || die "먼저 claude-account init <이름> 을 실행해라."
+  if [[ "$cur" == "$name" ]]; then
+    log "이미 $name 프로필이다."
+    open_app
+    return 0
+  fi
+  target="$BASE/Claude.$name"
+  parked="$BASE/Claude.$cur"
+  [[ -d "$target" ]] || die "프로필 $name 이 없다. claude-account new $name 으로 먼저 만들어라."
+  [[ ! -e "$parked" ]] || die "$parked 가 이미 있어서 지금 프로필을 쉬게 할 자리가 없다."
+
+  quit_app
+  require_app_closed
+
+  for f in "${SYNCED_FILES[@]}"; do
+    [[ -f "$ACTIVE/$f" ]] && cp -p "$ACTIVE/$f" "$target/$f"
+  done
+
+  mv "$ACTIVE" "$parked"
+  if ! mv "$target" "$ACTIVE"; then
+    mv "$parked" "$ACTIVE"
+    die "프로필을 옮기지 못해 원래대로 되돌렸다."
+  fi
+  link_shared "$ACTIVE"
+  link_orgs
+  log "$cur → $name 으로 바꿨다."
+  open_app
+}
+
+cmd_status() {
+  local cur dir
+  cur="$(active_name)"
+  if [[ -z "$cur" ]]; then
+    log "아직 초기화하지 않았다. claude-account init <이름>"
+    return 0
+  fi
+  log "활성: $cur"
+  shopt -s nullglob
+  for dir in "$BASE"/Claude.*/; do
+    dir="${dir%/}"
+    [[ -f "$dir/$MARKER" ]] && log "쉬는 중: $(cat "$dir/$MARKER")"
+  done
+  shopt -u nullglob
+}
+
+case "${1:-}" in
+  init) shift; cmd_init "$@" ;;
+  new) shift; cmd_new "$@" ;;
+  use) shift; cmd_use "$@" ;;
+  status | "") cmd_status ;;
+  *) die "모르는 명령: $1 (init, new, use, status)" ;;
+esac

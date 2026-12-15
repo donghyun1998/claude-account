@@ -27,6 +27,12 @@ TS="$(date +%Y%m%d-%H%M%S)"
 # 전환할 때 나가는 프로필의 것으로 들어오는 프로필을 덮어쓴다.
 SYNCED_DIRS=(claude-code-sessions side-session-notes)
 SYNCED_FILES=(git-worktrees.json ccd-session-presets.json)
+# 앱 안 브라우저 창은 이 파티션에 쿠키와 저장소를 둔다. 브라우저 로그인은 계정과 상관없이 같게 둔다.
+# 쿠키는 키체인의 같은 앱 키로 암호화돼서 프로필끼리 복사해도 읽힌다.
+# 캐시(1.6GB 중 대부분)는 빼고 넘긴다.
+BROWSER_PARTITION="Partitions/launch-preview-cowork-shared"
+BROWSER_EXCLUDES=(--exclude 'Cache' --exclude 'Cache.noindex' --exclude 'Code Cache' --exclude 'Code Cache.noindex'
+  --exclude 'GPUCache' --exclude 'DawnGraphiteCache' --exclude 'DawnWebGPUCache')
 # 내려받은 VM 이미지와 Claude Code 바이너리(합쳐 13GB 정도)는 새 프로필을 만들 때 APFS 복제(cp -c)로 넘긴다.
 # 복제는 디스크를 더 쓰지 않고, 그 뒤로는 프로필마다 앱이 따로 관리한다.
 CLONED_DIRS=(vm_bundles claude-code claude-code-vm)
@@ -156,6 +162,10 @@ sync_profile() {
   for name in "${SYNCED_FILES[@]}"; do
     [[ -f "$from/$name" ]] && cp -p "$from/$name" "$to/$name"
   done
+  if [[ -d "$from/$BROWSER_PARTITION" ]]; then
+    mkdir -p "$to/$BROWSER_PARTITION"
+    rsync -a --delete "${BROWSER_EXCLUDES[@]}" "$from/$BROWSER_PARTITION/" "$to/$BROWSER_PARTITION/"
+  fi
   return 0
 }
 

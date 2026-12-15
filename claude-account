@@ -26,7 +26,7 @@ TS="$(date +%Y%m%d-%H%M%S)"
 
 # 전환할 때 나가는 프로필의 것으로 들어오는 프로필을 덮어쓴다.
 SYNCED_DIRS=(claude-code-sessions side-session-notes)
-SYNCED_FILES=(git-worktrees.json ccd-session-presets.json)
+SYNCED_FILES=(git-worktrees.json ccd-session-presets.json chrome-import-sites.json)
 # 앱 안 브라우저 창은 이 파티션에 쿠키와 저장소를 둔다. 브라우저 로그인은 계정과 상관없이 같게 둔다.
 # 쿠키는 키체인의 같은 앱 키로 암호화돼서 프로필끼리 복사해도 읽힌다.
 # 캐시(1.6GB 중 대부분)는 빼고 넘긴다.
@@ -166,7 +166,87 @@ sync_profile() {
     mkdir -p "$to/$BROWSER_PARTITION"
     rsync -a --delete "${BROWSER_EXCLUDES[@]}" "$from/$BROWSER_PARTITION/" "$to/$BROWSER_PARTITION/"
   fi
+  sync_prefs "$from" "$to"
   return 0
+}
+
+# Code 탭 화면 설정(추론 수준, 편집기, 필터, 창 배치, 폴더별 권한 모드 등)은
+# claude_desktop_config.json 의 preferences.epitaxyPrefs 에 있고, 테마는 config.json 에 있다.
+# 두 파일에는 계정별 값과 MCP 서버 설정도 섞여 있어서 파일째 복사하지 않고 정한 키만 옮긴다.
+# - 계정 ID 가 붙지 않은 화면 설정은 그대로 덮어쓴다.
+# - 폴더별 권한 모드는 계정 ID 가 붙어 있어서, 나가는 계정 ID 를 들어오는 계정 ID 로 바꿔 옮긴다.
+# - 계정 ID 가 붙은 나머지 키(안내를 봤는지 여부 등)는 옮기지 않는다.
+# 계정 ID 는 mcp-user-tool-toggles.json 의 owners 키에서 읽는다. 들어오는 계정이 아직 로그인한 적 없으면 권한 모드만 건너뛴다.
+sync_prefs() {
+  python3 -I - "$1" "$2" <<'PY'
+import json, os, re, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+ACCOUNT_KEYED = ("epitaxy-folder-permission-mode-v2.", "epitaxy-folder-permission-mode.")
+TOP_PREFS = ("launchPreviewPersistedWorkspaces", "launchPreviewStorage", "dockBounceEnabled")
+CONFIG_KEYS = ("userThemeMode", "windowControlsZoomFactor")
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+def save(path, data, like):
+    tmp = path + ".claude-account.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, os.stat(like).st_mode & 0o777 if os.path.exists(like) else 0o600)
+    os.replace(tmp, path)
+
+def account_id(profile):
+    toggles = load(os.path.join(profile, "mcp-user-tool-toggles.json")) or {}
+    owners = [k for k in (toggles.get("owners") or {}) if UUID.fullmatch(k)]
+    return owners[0] if len(owners) == 1 else None
+
+src_acct, dst_acct = account_id(src), account_id(dst)
+
+src_cfg = load(os.path.join(src, "claude_desktop_config.json"))
+if src_cfg is not None:
+    dst_path = os.path.join(dst, "claude_desktop_config.json")
+    dst_cfg = load(dst_path) or {}
+    sp = src_cfg.get("preferences") or {}
+    dp = dst_cfg.setdefault("preferences", {})
+    se = sp.get("epitaxyPrefs") or {}
+    de = dp.setdefault("epitaxyPrefs", {})
+    moved = 0
+    for key, value in se.items():
+        if not UUID.search(key):
+            de[key] = value
+            moved += 1
+        elif src_acct and dst_acct and key.startswith(ACCOUNT_KEYED) and key.endswith("." + src_acct):
+            target = key[: -len(src_acct)] + dst_acct
+            # 폴더 경로별 모드 사전이라, 들어오는 계정에만 있던 폴더 설정은 남기고 합친다.
+            if isinstance(value, dict) and isinstance(de.get(target), dict):
+                de[target] = {**de[target], **value}
+            else:
+                de[target] = value
+            moved += 1
+    for key in TOP_PREFS:
+        if key in sp:
+            dp[key] = sp[key]
+    save(dst_path, dst_cfg, os.path.join(src, "claude_desktop_config.json"))
+    print(f"  Code 탭 설정 {moved} 개를 옮겼다" + ("" if dst_acct else " (들어오는 계정이 아직 로그인 전이라 폴더별 권한 모드는 건너뛰었다)"))
+
+src_conf = load(os.path.join(src, "config.json"))
+dst_conf_path = os.path.join(dst, "config.json")
+dst_conf = load(dst_conf_path)
+if src_conf is not None and dst_conf is not None:
+    changed = False
+    for key in CONFIG_KEYS:
+        if key in src_conf and dst_conf.get(key) != src_conf[key]:
+            dst_conf[key] = src_conf[key]
+            changed = True
+    if changed:
+        save(dst_conf_path, dst_conf, dst_conf_path)
+PY
 }
 
 cmd_init() {
